@@ -3071,8 +3071,12 @@ static struct ibv_qp *create_qp(struct ibv_context *context,
 
 	resp_drv = attr->comp_mask & MLX5_CREATE_QP_EX2_COMP_MASK ?
 			&resp_ex.drv_payload : &resp.drv_payload;
-	if (attr->qp_type == IBV_QPT_RC && attr->sender_side == 1)
+	if (attr->qp_type == IBV_QPT_RC && attr->sender_side == 1) {
+		const char *ordered = getenv("MLX5_HOLLOW_RC_ORDERED");
 		qp->hollow_rc = 1;
+		if (ordered && !strcmp(ordered, "1"))
+			qp->flags |= MLX5_QP_FLAGS_HOLLOW_ORDERED;
+	}
 	if (resp_drv->comp_mask & MLX5_IB_CREATE_QP_RESP_MASK_USR_RC_CNT)
 		qp->usr_rc_cnt = resp_drv->usr_rc_cnt;
 	if (!ctx->cqe_version) {

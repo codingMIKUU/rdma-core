@@ -1864,7 +1864,10 @@ static inline int _mlx5_post_send(struct ibv_qp *ibqp, struct ibv_send_wr *wr,
 
 	uint64_t wr_id;
 	bool srm_fast = qp->srm_fast_ready;
-	bool lock_sq = !srm_fast;
+	/* A stream's data writer and receive-side ACK producer can post to
+	 * the same logical QP concurrently. Protect its cur_post/markers while
+	 * retaining the existing lock-free policy for non-ordered MPI QPs. */
+	bool lock_sq = !srm_fast || (qp->flags & MLX5_QP_FLAGS_HOLLOW_ORDERED);
 	int phase_stats =
 		qp->hollow_rc && qp->sender_side && srm_stats_is_enabled();
 	uint64_t phase_start = phase_stats ? rdtsc() : 0;
@@ -1912,7 +1915,10 @@ static inline int _mlx5_post_send(struct ibv_qp *ibqp, struct ibv_send_wr *wr,
 		struct mlx5_srm_mapping_bundle *post_mapping = qp->srm_mapping;
 		bool srm_signaled;
 
-		if (srm_fast && qp->srm_large_fast_ready &&
+		/* Ordered byte streams must never stripe one logical QP across
+		 * independent small/large transport QPs. Ordinary/MPI defaults stay
+		 * size-aware; the policy is captured once when creating the QP. */
+		if (srm_fast && !(qp->flags & MLX5_QP_FLAGS_HOLLOW_ORDERED) && qp->srm_large_fast_ready &&
 		    qp->srm_large_msg_threshold &&
 		    mlx5_srm_wr_data_bytes(wr) >= qp->srm_large_msg_threshold) {
 			post_wq = &qp->srm_large_sq;

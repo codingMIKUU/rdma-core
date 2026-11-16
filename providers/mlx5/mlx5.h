@@ -816,6 +816,7 @@ enum mlx5_qp_flags {
 	MLX5_QP_FLAGS_USE_UNDERLAY = 0x01,
 	MLX5_QP_FLAGS_DRAIN_SIGERR = 0x02,
 	MLX5_QP_FLAGS_OOO_DP = 1 << 2,
+	MLX5_QP_FLAGS_HOLLOW_ORDERED = 1 << 3,
 };
 
 struct mlx5_qp {
