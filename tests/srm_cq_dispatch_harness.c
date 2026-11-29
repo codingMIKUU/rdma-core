@@ -72,6 +72,7 @@ struct mlx5_qp {
 	uint8_t srm_completion_queued, srm_large_fast_ready, srm_cq_attached;
 	uint8_t srm_cq_mode_known, srm_cq_mode_legacy, srm_cq_dispatch;
 	uint8_t srm_cq_direct, srm_direct_ready_queued;
+	uint8_t srm_adaptive;
 	struct mlx5_qp *srm_direct_ready_next;
 };
 
@@ -209,6 +210,106 @@ static void test_progress(void)
 	ctrl[1].completion_error_vendor = 77;
 	assert(poll_cq(&cq.verbs_cq.cq, 2, wc, 0) == 1);
 	assert(wc[0].status == IBV_WC_REM_ACCESS_ERR && wc[0].vendor_err == 77);
+	cleanup_qp(&qp);
+	cleanup_cq(&cq);
+}
+
+/* Migration keeps immutable markers on both physical control pages. Even
+ * a completed new lane cannot overtake an older logical signaled WR. */
+static void test_progress_migrated_stream(void)
+{
+	struct mlx5_cq cq;
+	struct mlx5_qp qp;
+	struct mlx5_sq_ctrl_page ctrl[2];
+	struct ibv_wc wc[4];
+
+	init_cq(&cq);
+	init_qp(&qp, &cq, ctrl, false, 15);
+	queue(&qp, 0, 7, 1501);
+	queue(&qp, 1, 31, 1502);
+	ctrl[0].cons_idx = 7;
+	ctrl[1].cons_idx = 32;
+	/* qp now sends through lane1; old marker must still inspect lane0. */
+	qp.sq_ctrl = &ctrl[1];
+	assert(!poll_cq(&cq.verbs_cq.cq, 4, wc, 1));
+	ctrl[0].cons_idx = 8;
+	assert(poll_cq(&cq.verbs_cq.cq, 1, wc, 1) == 1);
+	assert(wc[0].wr_id == 1501 && wc[0].status == IBV_WC_SUCCESS);
+	assert(poll_cq(&cq.verbs_cq.cq, 4, wc, 1) == 1);
+	assert(wc[0].wr_id == 1502 && wc[0].status == IBV_WC_SUCCESS);
+	assert(!poll_cq(&cq.verbs_cq.cq, 4, wc, 1));
+	cleanup_qp(&qp);
+	cleanup_cq(&cq);
+}
+
+static void test_progress_adaptive_gate_error(void)
+{
+	struct mlx5_cq cq;
+	struct mlx5_qp qp;
+	struct mlx5_sq_ctrl_page ctrl[2];
+	struct ibv_wc wc[4];
+	unsigned int i;
+	const uint64_t starts[] = {8, UINT64_MAX};
+
+	for (i = 0; i < sizeof(starts) / sizeof(starts[0]); i++) {
+		uint64_t start = starts[i];
+
+		init_cq(&cq);
+		init_qp(&qp, &cq, ctrl, false, 16);
+		qp.srm_adaptive = 1;
+		/* An earlier accepted prefix marker must retain completion
+		 * ordering even though every later marker can already flush. */
+		queue(&qp, 0, start - 1, 1601);
+		queue(&qp, 0, start, 1602);
+		queue(&qp, 0, start + 1, 1603);
+		ctrl[0].cons_idx = start - 1;
+		ctrl[0].adaptive_gate_error_idx = start + 1;
+		__atomic_store_n(&ctrl[0].adaptive_gate_error, 1, __ATOMIC_RELEASE);
+		assert(!poll_cq(&cq.verbs_cq.cq, 4, wc, 1));
+		assert(qp.srm_completion_tail == 0 && ctrl[0].cons_idx == start - 1);
+		/* Only the genuine prefix CQ progress is allowed to advance cons. */
+		ctrl[0].cons_idx = start;
+		assert(poll_cq(&cq.verbs_cq.cq, 1, wc, 1) == 1);
+		assert(wc[0].wr_id == 1601 && wc[0].status == IBV_WC_SUCCESS);
+		assert(poll_cq(&cq.verbs_cq.cq, 4, wc, 1) == 2);
+		assert(wc[0].wr_id == 1602 && wc[0].status == IBV_WC_WR_FLUSH_ERR);
+		assert(wc[1].wr_id == 1603 && wc[1].status == IBV_WC_WR_FLUSH_ERR);
+		assert(wc[0].vendor_err == 0 && wc[1].vendor_err == 0);
+		assert(ctrl[0].cons_idx == start);
+		assert(!ctrl[0].issued_total && !ctrl[0].completed_total);
+		assert(!poll_cq(&cq.verbs_cq.cq, 4, wc, 1));
+		cleanup_qp(&qp);
+		cleanup_cq(&cq);
+	}
+	/* The only application marker can cover earlier UNSIGNALED WRs in
+	 * the physical prefix. A never-doorbelled suffix is safe to flush only
+	 * after that entire prefix completes, regardless of the marker FIFO. */
+	init_cq(&cq);
+	init_qp(&qp, &cq, ctrl, false, 18);
+	qp.srm_adaptive = 1;
+	queue(&qp, 0, 5, 1801);
+	ctrl[0].adaptive_gate_error_idx = 4;
+	__atomic_store_n(&ctrl[0].adaptive_gate_error, 1, __ATOMIC_RELEASE);
+	ctrl[0].cons_idx = 2;
+	assert(!poll_cq(&cq.verbs_cq.cq, 4, wc, 1));
+	assert(qp.srm_completion_tail == 0 && ctrl[0].cons_idx == 2);
+	ctrl[0].cons_idx = 3;
+	assert(poll_cq(&cq.verbs_cq.cq, 4, wc, 1) == 1);
+	assert(wc[0].wr_id == 1801 && wc[0].status == IBV_WC_WR_FLUSH_ERR);
+	assert(ctrl[0].cons_idx == 3);
+	assert(!ctrl[0].issued_total && !ctrl[0].completed_total);
+	cleanup_qp(&qp);
+	cleanup_cq(&cq);
+	/* Fixed-count QPs must not interpret optional adaptive metadata. */
+	init_cq(&cq);
+	init_qp(&qp, &cq, ctrl, false, 17);
+	queue(&qp, 0, 9, 1701);
+	ctrl[0].adaptive_gate_error_idx = 10;
+	ctrl[0].adaptive_gate_error = 1;
+	assert(!poll_cq(&cq.verbs_cq.cq, 4, wc, 1));
+	ctrl[0].cons_idx = 10;
+	assert(poll_cq(&cq.verbs_cq.cq, 4, wc, 1) == 1);
+	assert(wc[0].wr_id == 1701 && wc[0].status == IBV_WC_SUCCESS);
 	cleanup_qp(&qp);
 	cleanup_cq(&cq);
 }
@@ -508,6 +609,8 @@ static void test_direct_index_reuse(void)
 int main(void)
 {
 	test_progress();
+	test_progress_migrated_stream();
+	test_progress_adaptive_gate_error();
 	test_dispatch_order_and_hardware();
 	test_growth_and_reused_slots();
 	test_wrap_retirement_and_corruption();
@@ -517,6 +620,6 @@ int main(void)
 	test_direct_u64_owner_wrap_and_retired_qp();
 	test_direct_shared_cq();
 	test_direct_index_reuse();
-	puts("Hollow CQ: 10 production-function cases passed (all three delivery modes)");
+	puts("Hollow CQ: 12 production-function cases passed (all three delivery modes)");
 	return 0;
 }

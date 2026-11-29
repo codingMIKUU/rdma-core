@@ -3571,7 +3571,7 @@ static void mlx5_srm_release_mapping(struct mlx5_context *ctx,
 			continue;
 
 		pthread_mutex_lock(&ctx->srm_mapping_mutex);
-		if (--bundle->refs == 0) {
+		if (!bundle->adaptive_pinned && --bundle->refs == 0) {
 			for (link = &ctx->srm_mapping_bundles; *link;
 			     link = &(*link)->next) {
 				if (*link == bundle) {
@@ -3601,6 +3601,10 @@ static void mlx5_srm_release_mapping(struct mlx5_context *ctx,
 	qp->sq_publish_token = NULL;
 	qp->sq_publish_depth = 0;
 	qp->srm_fast_ready = 0;
+	qp->srm_adaptive = 0;
+	qp->srm_adaptive_has_last = 0;
+	qp->srm_adaptive_epoch = 0;
+	qp->srm_adaptive_last_lane = 0;
 
 	qp->srm_large_mapping = NULL;
 	qp->srm_large_sq_mmap_buf = NULL;
@@ -3629,6 +3633,8 @@ void mlx5_srm_release_mappings(struct mlx5_context *ctx)
 			munmap(bundle->farm_db_map, bundle->farm_db_map_len);
 		free(bundle);
 	}
+	ctx->srm_adaptive_lane_count = 0;
+	memset(ctx->srm_adaptive_lanes, 0, sizeof(ctx->srm_adaptive_lanes));
 	if (ctx->srm_ctrl_map) {
 		munmap(ctx->srm_ctrl_map, ctx->srm_ctrl_map_len);
 		ctx->srm_ctrl_map = NULL;
@@ -3699,7 +3705,8 @@ static int mlx5_srm_acquire_mapping(struct mlx5_context *ctx,
 			errno = EPROTO;
 			goto err_unlock;
 		}
-		bundle->refs++;
+		if (!bundle->adaptive_pinned)
+			bundle->refs++;
 		goto attach;
 	}
 
@@ -3802,6 +3809,111 @@ err_sq:
 err_unlock:
 	pthread_mutex_unlock(&ctx->srm_mapping_mutex);
 	return errno;
+}
+
+/* All candidate maps are prepared at attach time.  Posting never mmaps or
+ * takes the context mutex, and old completion-marker ctrl pointers stay valid
+ * until context close even after their logical QP has moved to another lane. */
+static int mlx5_srm_acquire_adaptive_mapping(
+	struct mlx5_context *ctx, struct mlx5_qp *qp,
+	const struct mlx5_ib_modify_qp_resp *resp)
+{
+	struct mlx5_srm_adaptive_directory *directory = MAP_FAILED;
+	struct mlx5_srm_mapping_bundle *lanes[MLX5_SRM_ADAPTIVE_MAX_LANES];
+	uint32_t lane_count, i;
+	int ret = EPROTO;
+
+	if (resp->adaptive_abi != MLX5_SRM_ADAPTIVE_ABI ||
+	    resp->adaptive_mmap_len < sizeof(*directory) ||
+	    qp->srm_cq_dispatch || qp->srm_cq_direct ||
+	    !(qp->flags & MLX5_QP_FLAGS_HOLLOW_ORDERED) ||
+	    resp->large_kernel_qpn || resp->kernel_sq_wqe_shift != 6)
+		return EPROTO;
+
+	lane_count = __atomic_load_n(&ctx->srm_adaptive_lane_count,
+				    __ATOMIC_ACQUIRE);
+	if (!lane_count) {
+		directory = mmap(NULL, resp->adaptive_mmap_len, PROT_READ,
+				 MAP_SHARED, ctx->ibv_ctx.context.cmd_fd,
+				 resp->adaptive_mmap_offset);
+		if (directory == MAP_FAILED)
+			return errno;
+		lane_count = directory->lane_count;
+		if (directory->abi != MLX5_SRM_ADAPTIVE_ABI || !lane_count ||
+		    lane_count > MLX5_SRM_ADAPTIVE_MAX_LANES ||
+		    directory->lane_stride != sizeof(directory->lane[0]))
+			goto out;
+
+		for (i = 0; i < lane_count; ++i) {
+			const struct mlx5_ib_modify_qp_resp *lane =
+				&directory->lane[i];
+
+			if (lane->sq_state_slot_idx != i || !lane->kernel_qpn ||
+			    lane->large_kernel_qpn ||
+			    lane->kernel_sq_wqe_cnt != resp->kernel_sq_wqe_cnt ||
+			    lane->kernel_sq_wqe_shift != resp->kernel_sq_wqe_shift ||
+			    lane->kernel_sq_max_post != resp->kernel_sq_max_post ||
+			    lane->kernel_sq_max_gs != resp->kernel_sq_max_gs ||
+			    lane->kernel_sq_qp_state_max_gs !=
+				resp->kernel_sq_qp_state_max_gs ||
+			    lane->publish_depth != resp->kernel_sq_wqe_cnt ||
+			    lane->publish_mmap_len <
+				(uint64_t)lane->publish_depth * sizeof(uint64_t) * 4)
+				goto out;
+			ret = mlx5_srm_acquire_mapping(ctx, qp, lane);
+			if (ret)
+				goto out;
+			pthread_mutex_lock(&ctx->srm_mapping_mutex);
+			if (!qp->srm_mapping->adaptive_pinned) {
+				qp->srm_mapping->adaptive_ctrl_base = ctx->srm_ctrl_map;
+				qp->srm_mapping->adaptive_lane_count = lane_count;
+				qp->srm_mapping->adaptive_pinned = true;
+			}
+			lanes[i] = qp->srm_mapping;
+			pthread_mutex_unlock(&ctx->srm_mapping_mutex);
+			ret = EPROTO;
+		}
+
+		pthread_mutex_lock(&ctx->srm_mapping_mutex);
+		if (ctx->srm_adaptive_lane_count &&
+		    ctx->srm_adaptive_lane_count != lane_count) {
+			pthread_mutex_unlock(&ctx->srm_mapping_mutex);
+			goto out;
+		}
+		if (!ctx->srm_adaptive_lane_count) {
+			for (i = 0; i < lane_count; ++i)
+				ctx->srm_adaptive_lanes[i] = lanes[i];
+			__atomic_store_n(&ctx->srm_adaptive_lane_count, lane_count,
+					 __ATOMIC_RELEASE);
+		}
+		pthread_mutex_unlock(&ctx->srm_mapping_mutex);
+	}
+	if (resp->sq_state_slot_idx >= lane_count ||
+	    ctx->srm_adaptive_lanes[resp->sq_state_slot_idx]->kernel_qpn !=
+		resp->kernel_qpn)
+		goto out;
+	ret = mlx5_srm_acquire_mapping(ctx, qp, resp);
+	if (!ret) {
+		struct mlx5_sq_ctrl_page *control = ctx->srm_ctrl_map;
+
+		if (__atomic_load_n(&control->adaptive_abi, __ATOMIC_ACQUIRE) !=
+		    MLX5_SRM_ADAPTIVE_ABI) {
+			ret = EPROTO;
+			goto out;
+		}
+		qp->srm_adaptive = 1;
+		qp->srm_adaptive_has_last = 0;
+		qp->srm_adaptive_epoch = 0;
+	}
+out:
+	if (directory != MAP_FAILED)
+		munmap(directory, resp->adaptive_mmap_len);
+	/* A retry on this same logical QP must re-enter adaptive setup rather
+	 * than mistake the last partially mapped candidate for a complete attach.
+	 * Context-pinned candidates remain cached for the next attempt. */
+	if (ret)
+		mlx5_srm_release_mapping(ctx, qp);
+	return ret;
 }
 
 static int mlx5_srm_acquire_large_mapping(struct mlx5_context *ctx,
@@ -4167,6 +4279,8 @@ int __mlx5_modify_qp(struct ibv_qp *qp, struct ibv_qp_attr *attr,
 			fprintf(stderr, "Hollow RC completions require ibv_poll_cq; CQEX is unsupported\n");
 			return EOPNOTSUPP;
 		}
+		if (!mqp->srm_adaptive_legacy)
+			cmd_ex.comp_mask |= MLX5_IB_MODIFY_QP_SRM_ADAPTIVE;
 		if (!mqp->srm_cq_mode_legacy) {
 			cmd_ex.comp_mask |= MLX5_IB_MODIFY_QP_SRM_CQ_MODE;
 			if (!mqp->srm_cq_mode_known || mqp->srm_cq_direct)
@@ -4228,6 +4342,16 @@ int __mlx5_modify_qp(struct ibv_qp *qp, struct ibv_qp_attr *attr,
 		ret = ibv_cmd_modify_qp_ex(qp, attr, attr_mask, &cmd_ex.ibv_cmd,
 					   cmd_ex_size, &resp.ibv_resp,
 					   sizeof(resp));
+		/* An old kernel rejects unknown capability flags before changing
+		 * INIT. Retry that one negotiation without adaptive support. */
+		if (ret == EOPNOTSUPP && srm_mode_probe &&
+		    (cmd_ex.comp_mask & MLX5_IB_MODIFY_QP_SRM_ADAPTIVE)) {
+			cmd_ex.comp_mask &= ~MLX5_IB_MODIFY_QP_SRM_ADAPTIVE;
+			mqp->srm_adaptive_legacy = 1;
+			memset(&resp, 0, sizeof(resp));
+			ret = ibv_cmd_modify_qp_ex(qp, attr, attr_mask,
+				&cmd_ex.ibv_cmd, cmd_ex_size, &resp.ibv_resp, sizeof(resp));
+		}
 		/* Retry the previous two-mode negotiation before a legacy probe. */
 		if (ret == EOPNOTSUPP && srm_mode_probe) {
 			cmd_ex.comp_mask &= ~MLX5_IB_MODIFY_QP_SRM_CQ_DIRECT;
@@ -4304,8 +4428,15 @@ int __mlx5_modify_qp(struct ibv_qp *qp, struct ibv_qp_attr *attr,
 		}
 		if ((resp.drv_payload.comp_mask & mapping_mask) &&
 		    !mqp->srm_mapping) {
-			int mapping_ret = mlx5_srm_acquire_mapping(
-				context, mqp, &resp.drv_payload);
+			int mapping_ret;
+
+			if (resp.drv_payload.comp_mask &
+			    MLX5_IB_MODIFY_QP_RESP_MASK_ADAPTIVE)
+				mapping_ret = mlx5_srm_acquire_adaptive_mapping(
+					context, mqp, &resp.drv_payload);
+			else
+				mapping_ret = mlx5_srm_acquire_mapping(
+					context, mqp, &resp.drv_payload);
 
 			if (mapping_ret) {
 				fprintf(stderr,

@@ -309,6 +309,7 @@ struct mlx5_reserved_qpns {
 
 struct mlx5_dv_context_ops;
 struct mlx5_srm_mapping_bundle;
+#define MLX5_SRM_ADAPTIVE_MAX_LANES 64U
 
 #define MLX5_DMA_MMO_MAX_SIZE	(1ULL << 31)
 struct mlx5_dma_mmo_caps {
@@ -337,6 +338,9 @@ struct mlx5_context {
 	void				*srm_ctrl_map;
 	size_t				srm_ctrl_map_len;
 	struct mlx5_srm_mapping_bundle	*srm_mapping_bundles;
+	/* Published once; adaptive lane mappings live until context teardown. */
+	struct mlx5_srm_mapping_bundle *srm_adaptive_lanes[MLX5_SRM_ADAPTIVE_MAX_LANES];
+	uint32_t srm_adaptive_lane_count;
 
 	struct {
 		struct mlx5_srq	      **table;
@@ -515,7 +519,19 @@ struct mlx5_sq_ctrl_page {
 	uint64_t latest_hot_hint;
 	uint8_t hot_hint_pad[56];
 	/* A power-of-two stride keeps every control slot within one mmap page. */
-	uint8_t slot_pad[192];
+	uint32_t adaptive_abi;
+	uint32_t adaptive_count;
+	uint32_t adaptive_epoch;
+	uint32_t adaptive_seed;
+	uint64_t adaptive_attach_seq;
+	uint64_t adaptive_repeated;
+	uint64_t adaptive_completed_bytes;
+	uint64_t adaptive_completed_wqes;
+	uint64_t adaptive_posted_bytes;
+	uint64_t adaptive_gate_error_idx;
+	uint32_t adaptive_gate_error;
+	uint32_t adaptive_gate_wait_seq;
+	uint8_t slot_pad[120];
 } __attribute__((aligned(64)));
 _Static_assert(sizeof(struct mlx5_sq_ctrl_page) == 512,
 	       "hollow RC ctrl ABI must occupy eight cachelines");
@@ -581,6 +597,9 @@ struct mlx5_srm_mapping_bundle {
 	uint32_t slot_idx;
 	uint32_t refs;
 	uint32_t publish_depth;
+	struct mlx5_sq_ctrl_page *adaptive_ctrl_base;
+	uint32_t adaptive_lane_count;
+	bool adaptive_pinned;
 	void *sq_map;
 	size_t sq_map_len;
 	uint64_t *publish_map;
@@ -923,6 +942,13 @@ struct mlx5_qp {
 	uint8_t hollow_rc;
 	uint8_t srm_fast_ready;
 	uint8_t srm_large_fast_ready;
+	uint8_t srm_adaptive_legacy;
+	uint8_t srm_adaptive;
+	uint8_t srm_adaptive_has_last;
+	uint8_t srm_adaptive_repeat_seen;
+	uint32_t srm_adaptive_epoch;
+	uint32_t srm_adaptive_last_lane;
+	uint64_t srm_adaptive_last;
 	uint8_t srm_cq_mode_known;
 	uint8_t srm_cq_mode_legacy;
 	uint8_t srm_cq_dispatch;

@@ -460,6 +460,7 @@ enum mlx5_ib_modify_qp_mask {
 	/* Provider understands the negotiated Hollow completion delivery mode. */
 	MLX5_IB_MODIFY_QP_SRM_CQ_MODE = 1 << 1,
 	MLX5_IB_MODIFY_QP_SRM_CQ_DIRECT = 1 << 2,
+	MLX5_IB_MODIFY_QP_SRM_ADAPTIVE = 1 << 3,
 };
 
 struct mlx5_ib_modify_qp {
@@ -531,6 +532,22 @@ struct mlx5_ib_modify_qp_resp {
 	__u32	large_farm_credit_slot_idx;
 	__u32	large_farm_direct_db_batch;
 	__u32	large_farm_reserved;
+	/* Optional immutable candidate mapping directory, scoped to ucontext. */
+	__u64	adaptive_mmap_offset;
+	__u32	adaptive_mmap_len;
+	__u32	adaptive_abi;
+};
+
+#define MLX5_SRM_ADAPTIVE_ABI 0x41445102U
+#define MLX5_SRM_ADAPTIVE_MAX_LANES 64U
+/* lane_stride allows validation before interpreting a descriptor.  Descriptor
+ * adaptive_* fields are zero: the directory is immutable and non-recursive. */
+struct mlx5_srm_adaptive_directory {
+	__u32 abi;
+	__u32 lane_count;
+	__u32 lane_stride;
+	__u32 reserved;
+	struct mlx5_ib_modify_qp_resp lane[MLX5_SRM_ADAPTIVE_MAX_LANES];
 };
 
 enum mlx5_ib_modify_qp_resp_mask {
@@ -543,6 +560,7 @@ enum mlx5_ib_modify_qp_resp_mask {
 	MLX5_IB_MODIFY_QP_RESP_MASK_CQ_MODE = 1UL << 6,
 	MLX5_IB_MODIFY_QP_RESP_MASK_CQ_DISPATCH = 1UL << 7,
 	MLX5_IB_MODIFY_QP_RESP_MASK_CQ_DIRECT = 1UL << 8,
+	MLX5_IB_MODIFY_QP_RESP_MASK_ADAPTIVE = 1UL << 9,
 };
 
 /* Native-endian CPU-to-CPU CQ; never aliases a hardware receive CQ.

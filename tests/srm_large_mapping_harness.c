@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/mman.h>
 
 #include "srm_mapping_types.inc"
@@ -22,6 +23,8 @@ struct test_wq {
 struct mlx5_context {
 	pthread_mutex_t srm_mapping_mutex;
 	struct mlx5_srm_mapping_bundle *srm_mapping_bundles;
+	struct mlx5_srm_mapping_bundle *srm_adaptive_lanes[64];
+	uint32_t srm_adaptive_lane_count;
 	void *srm_ctrl_map;
 	size_t srm_ctrl_map_len;
 	struct { struct { int cmd_fd; } context; } ibv_ctx;
@@ -37,6 +40,8 @@ struct mlx5_qp {
 	uint32_t sq_metadata_cnt, srm_large_sq_metadata_cnt;
 	uint32_t srm_large_msg_threshold;
 	bool hollow_rc, sender_side, srm_fast_ready, srm_large_fast_ready;
+	uint8_t srm_adaptive, srm_adaptive_has_last;
+	uint32_t srm_adaptive_epoch, srm_adaptive_last_lane;
 	struct test_wq sq, srm_large_sq;
 };
 
@@ -244,7 +249,7 @@ static void reject(struct mlx5_ib_modify_qp_resp resp)
 
 static void test_invalid_responses(void)
 {
-	INVALID(response_length, sizeof(struct mlx5_ib_modify_qp_resp) - 1);
+	INVALID(response_length, offsetof(struct mlx5_ib_modify_qp_resp, adaptive_mmap_offset) - 1);
 	INVALID(large_kernel_qpn, 0);
 	INVALID(large_sq_mmap_len, 16383);
 	INVALID(large_publish_mmap_len, 1024);
@@ -335,7 +340,7 @@ int main(void)
 {
 	_Static_assert(sizeof(struct mlx5_sq_ctrl_page) == 512,
 		       "extract the actual control-page ABI, not a dummy-sized stub");
-	_Static_assert(sizeof(struct mlx5_ib_modify_qp_resp) -
+	_Static_assert(offsetof(struct mlx5_ib_modify_qp_resp, adaptive_mmap_offset) -
 		offsetof(struct mlx5_ib_modify_qp_resp, large_farm_uar_mmap_offset) == 48,
 		"large DB extension must remain append-only and 48 bytes");
 	test_legacy_and_new();

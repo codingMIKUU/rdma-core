@@ -58,6 +58,169 @@
 #define SRM_RESERVE_MAX_WAIT_NS 5000000000ULL
 #define MLX5_SRM_DIRECT_DB_STATS_FLUSH_WINDOW (1ULL << 20)
 
+/* Jump consistent hashing preserves most routes when a candidate changes,
+ * including non-power-of-two counts used by refinement probes. */
+static uint32_t mlx5_srm_adaptive_target(uint32_t user_id, uint32_t seed,
+				       uint32_t count)
+{
+	uint64_t key = ((uint64_t)seed << 32) | user_id;
+	uint64_t next = 0;
+	uint32_t bucket = 0;
+
+	/* SplitMix finalizer avoids correlations in consecutive logical IDs. */
+	key += 0x9e3779b97f4a7c15ULL;
+	key = (key ^ (key >> 30)) * 0xbf58476d1ce4e5b9ULL;
+	key = (key ^ (key >> 27)) * 0x94d049bb133111ebULL;
+	key ^= key >> 31;
+	while (next < count) {
+		bucket = next;
+		key = key * 2862933555777941757ULL + 1;
+		next = ((uint64_t)(bucket + 1) << 31) / ((key >> 33) + 1);
+	}
+	return bucket;
+}
+
+/* SQ lock serializes data and ACK. Binding permits construction immediately;
+ * the first new-lane WQE carries the last ACCEPTED lane/ticket to gate DB.
+ * Changing only the mapping never erases that predecessor identity. */
+static int mlx5_srm_adaptive_route(struct mlx5_qp *qp)
+{
+	struct mlx5_context *ctx = to_mctx(qp->ibv_qp->context);
+	struct mlx5_sq_ctrl_page *control = ctx->srm_ctrl_map;
+	struct mlx5_srm_mapping_bundle *mapping;
+	uint32_t epoch, count, seed, target;
+
+	if (!qp->srm_adaptive)
+		return 0;
+	if (__atomic_load_n(&qp->sq_ctrl->adaptive_gate_error, __ATOMIC_ACQUIRE))
+		return EIO;
+	epoch = __atomic_load_n(&control->adaptive_epoch, __ATOMIC_ACQUIRE);
+	if (epoch & 1)
+		return EAGAIN;
+	if (epoch == qp->srm_adaptive_epoch)
+		return 0;
+	count = __atomic_load_n(&control->adaptive_count, __ATOMIC_RELAXED);
+	seed = __atomic_load_n(&control->adaptive_seed, __ATOMIC_RELAXED);
+	__atomic_thread_fence(__ATOMIC_ACQUIRE);
+	if (__atomic_load_n(&control->adaptive_epoch, __ATOMIC_ACQUIRE) != epoch)
+		return EAGAIN;
+	if (!count || count > ctx->srm_adaptive_lane_count)
+		return EPROTO;
+	target = mlx5_srm_adaptive_target(qp->usr_rc_cnt, seed, count);
+	mapping = ctx->srm_adaptive_lanes[target];
+	if (!mapping)
+		return EPROTO;
+	if (__atomic_load_n(&control[mapping->slot_idx].adaptive_gate_error,
+			    __ATOMIC_ACQUIRE))
+		return EIO;
+	if (mapping != qp->srm_mapping) {
+		/* Binding is immediate. The first WQE on a different lane carries
+		 * the predecessor lane/ticket and the DB owner gates it until the
+		 * predecessor completes. This keeps construction off the old lane. */
+
+		/* Candidate geometry was checked equal before its publication. No
+		 * metadata rings or logical application completion state are reset. */
+		qp->srm_mapping = mapping;
+		qp->srm_kernel_qpn = mapping->kernel_qpn;
+		qp->sq_ctrl_slot_idx = mapping->slot_idx;
+		qp->sq_ctrl = &((struct mlx5_sq_ctrl_page *)ctx->srm_ctrl_map)
+			[mapping->slot_idx];
+		qp->sq_mmap_buf = mapping->sq_map;
+		qp->sq_mmap_len = mapping->sq_map_len;
+		qp->sq_start = mapping->sq_map;
+		qp->sq.qend = mapping->sq_map +
+			((size_t)qp->sq.wqe_cnt << qp->sq.wqe_shift);
+		qp->sq_publish_token = mapping->publish_map;
+		qp->sq_publish_depth = mapping->publish_depth;
+	}
+	qp->srm_adaptive_epoch = epoch;
+	return 0;
+}
+
+/* Called only after a complete WQE is constructed, before its token release.
+ * Logical SQ locking makes last accepted reservation older than this one.
+ * Only the first WR on a different lane needs a dependency; subsequent WRs
+ * already follow it in that physical SQ's FIFO. */
+static inline void mlx5_srm_adaptive_publish(struct mlx5_qp *qp,
+	uint64_t *publish, uint32_t depth, uint64_t slot, uint64_t bytes)
+{
+	uint32_t index = slot & (depth - 1);
+	uint64_t lane = 0;
+
+	if (qp->srm_adaptive_has_last &&
+	    qp->srm_adaptive_last_lane != qp->sq_ctrl_slot_idx) {
+		lane = (uint64_t)qp->srm_adaptive_last_lane + 1;
+		publish[(size_t)depth * 2 + index] = qp->srm_adaptive_last;
+	}
+	publish[(size_t)depth * 3 + index] = lane;
+	publish[(size_t)depth + index] = bytes;
+	qp->srm_adaptive_last = slot + 1;
+	qp->srm_adaptive_last_lane = qp->sq_ctrl_slot_idx;
+	qp->srm_adaptive_has_last = 1;
+}
+
+/* db_owner is held and the token was acquired. Match the kernel gate exactly:
+ * 1=ready, 0=wait, -EIO=failed never-DB suffix. Earlier ready WQEs can still DB.
+ * All dependencies point to older reservations, so cross-swaps stay acyclic. */
+static inline int mlx5_srm_adaptive_gate(
+	struct mlx5_srm_mapping_bundle *mapping, struct mlx5_sq_ctrl_page *ctrl,
+	uint64_t *publish, uint32_t depth, uint64_t slot)
+{
+	struct mlx5_sq_ctrl_page *source;
+	uint32_t index = slot & (depth - 1);
+	uint64_t lane, ticket, cons, error;
+
+	if (__atomic_load_n(&ctrl->adaptive_gate_error, __ATOMIC_ACQUIRE) &&
+	    (int64_t)((slot + 1) - __atomic_load_n(
+		&ctrl->adaptive_gate_error_idx, __ATOMIC_RELAXED)) >= 0)
+		return -EIO;
+	lane = publish[(size_t)depth * 3 + index];
+	if (!lane)
+		return 1;
+	if (lane > mapping->adaptive_lane_count || !mapping->adaptive_ctrl_base)
+		goto failed;
+	source = &mapping->adaptive_ctrl_base[lane - 1];
+	ticket = publish[(size_t)depth * 2 + index];
+	cons = __atomic_load_n(&source->cons_idx, __ATOMIC_ACQUIRE);
+	/* Local flush of a new signaled WR may also release buffers of older
+	 * unsignaled WRs. Never propagate an error before their DMA has ended.
+	 * A locally failed source suffix needs only its hardware prefix drained;
+	 * an actually doorbelled source WR needs its own completion/flush. */
+	if (__atomic_load_n(&source->adaptive_gate_error, __ATOMIC_ACQUIRE)) {
+		error = __atomic_load_n(&source->adaptive_gate_error_idx,
+					__ATOMIC_RELAXED);
+		if ((int64_t)(ticket - error) >= 0) {
+			if ((int64_t)(cons - (error - 1)) < 0)
+				goto pending;
+			goto failed;
+		}
+	}
+	/* Check CQ errors after acquiring cons, including concurrent publication. */
+	error = __atomic_load_n(&source->completion_error_idx, __ATOMIC_RELAXED);
+	if (error != UINT64_MAX && (int64_t)(ticket - error) >= 0) {
+		if ((int64_t)(cons - ticket) < 0)
+			goto pending;
+		goto failed;
+	}
+	if ((int64_t)(cons - ticket) >= 0)
+		return 1;
+pending:
+	__atomic_store_n(&ctrl->adaptive_gate_wait_seq,
+		__atomic_load_n(&ctrl->adaptive_gate_wait_seq, __ATOMIC_RELAXED) + 1,
+		__ATOMIC_RELAXED);
+	return 0;
+
+failed:
+	if (!__atomic_load_n(&ctrl->adaptive_gate_error, __ATOMIC_RELAXED) ||
+	    (int64_t)((slot + 1) - __atomic_load_n(
+		&ctrl->adaptive_gate_error_idx, __ATOMIC_RELAXED)) < 0) {
+		__atomic_store_n(&ctrl->adaptive_gate_error_idx, slot + 1,
+				 __ATOMIC_RELAXED);
+		__atomic_store_n(&ctrl->adaptive_gate_error, 1, __ATOMIC_RELEASE);
+	}
+	return -EIO;
+}
+
 static int srm_wqe_debug_printed;
 
 static const uint32_t mlx5_ib_opcode[] = {
@@ -1361,6 +1524,38 @@ static inline void mlx5_srm_queue_completion(
 	mlx5_spin_unlock(&cq->lock);
 }
 
+/* Adaptive probing may intentionally concentrate producers on one SQ.
+ * Temporary pressure must yield to the caller, not sleep a native worker
+ * while holding its logical SQ lock. Failed CAS attempts accept no WR. */
+static int srm_reserve_wqe_nonblocking(struct mlx5_sq_ctrl_page *ctrl,
+				      uint32_t wqe_cnt, uint64_t *slot,
+				      uint64_t *cons_out)
+{
+	uint64_t limit = ((uint64_t)wqe_cnt * 2) / 3;
+	unsigned int attempt;
+
+	for (attempt = 0; attempt < 64; ++attempt) {
+		uint64_t cons = __atomic_load_n(&ctrl->cons_idx, __ATOMIC_ACQUIRE);
+		uint64_t resv = __atomic_load_n(&ctrl->resv_idx, __ATOMIC_RELAXED);
+		int64_t occupancy = (int64_t)(resv - cons);
+
+		if (__atomic_load_n(&ctrl->completion_error_idx,
+				    __ATOMIC_ACQUIRE) != UINT64_MAX || occupancy < 0 ||
+		    __atomic_load_n(&ctrl->adaptive_gate_error, __ATOMIC_ACQUIRE))
+			return EIO;
+		if ((uint64_t)occupancy >= limit)
+			return EAGAIN;
+		if (__atomic_compare_exchange_n(&ctrl->resv_idx, &resv, resv + 1,
+						false, __ATOMIC_RELAXED,
+						__ATOMIC_RELAXED)) {
+			*slot = resv;
+			*cons_out = cons;
+			return 0;
+		}
+	}
+	return EAGAIN;
+}
+
 static inline int srm_reserve_wqe_blocking(struct mlx5_sq_ctrl_page *ctrl,
 					    uint32_t wqe_cnt,
 					    uint32_t ctrl_slot_idx,
@@ -1594,6 +1789,31 @@ srm_publish_kernel_hot_hint(struct mlx5_srm_mapping_bundle *mapping)
 			 __ATOMIC_RELEASE);
 }
 
+/* db_owner is held and the entire selected prefix will be doorbelled. */
+static inline void mlx5_srm_adaptive_commit_db(
+	struct mlx5_sq_ctrl_page *ctrl, uint64_t *publish, uint32_t depth,
+	uint64_t tail, uint32_t sent, struct mlx5_wqe_ctrl_seg *last)
+{
+	uint64_t *prefix = publish + depth;
+	uint64_t bytes = ctrl->adaptive_posted_bytes;
+	uint8_t before = last->fm_ce_se;
+	uint32_t j;
+
+	for (j = 0; j < sent; ++j) {
+		uint32_t index = (tail + j) & (depth - 1);
+
+		bytes += prefix[index];
+		prefix[index] = bytes;
+	}
+	ctrl->adaptive_posted_bytes = bytes;
+	/* Reclamation is independent of application signaling. A real
+	 * transport completion at every DB tail covers silent old lanes;
+	 * no application completion marker is added. XOR preserves optional
+	 * WQE signatures without having to rescan the complete WQE. */
+	last->fm_ce_se |= MLX5_WQE_CTRL_CQ_UPDATE;
+	last->signature ^= before ^ last->fm_ce_se;
+}
+
 static inline void srm_try_direct_user_db(
 	struct mlx5_srm_mapping_bundle *mapping,
 	struct mlx5_sq_ctrl_page *ctrl_page, uint64_t *publish_token,
@@ -1716,6 +1936,10 @@ static inline void srm_try_direct_user_db(
 		     MLX5_SRM_PUBLISH_SEQ_MASK) !=
 		    ((post + 1) & MLX5_SRM_PUBLISH_SEQ_MASK))
 			break;
+		if (mapping->adaptive_pinned &&
+		    mlx5_srm_adaptive_gate(mapping, ctrl_page, publish_token,
+					   publish_depth, post) <= 0)
+			break;
 		wqe_ctrl = mapping->sq_map +
 			((size_t)idx << wq->wqe_shift);
 		opmod_idx_opcode = be32toh(
@@ -1747,6 +1971,10 @@ static inline void srm_try_direct_user_db(
 		srm_release_direct_db_credit(mapping->farm_credit_ctrl,
 					     claimed - sent);
 
+	/* A failed speculative helper scan must not convert lengths. */
+	if (mapping->adaptive_pinned)
+		mlx5_srm_adaptive_commit_db(ctrl_page, publish_token,
+					    publish_depth, tail, sent, last_ctrl);
 	if (require_full_prefix)
 		assert(tail + sent == target_tail);
 	srm_direct_ring_db(mapping, ctrl_page,
@@ -1867,7 +2095,8 @@ static inline int _mlx5_post_send(struct ibv_qp *ibqp, struct ibv_send_wr *wr,
 	/* A stream's data writer and receive-side ACK producer can post to
 	 * the same logical QP concurrently. Protect its cur_post/markers while
 	 * retaining the existing lock-free policy for non-ordered MPI QPs. */
-	bool lock_sq = !srm_fast || (qp->flags & MLX5_QP_FLAGS_HOLLOW_ORDERED);
+	bool lock_sq = !srm_fast || qp->srm_adaptive ||
+		(qp->flags & MLX5_QP_FLAGS_HOLLOW_ORDERED);
 	int phase_stats =
 		qp->hollow_rc && qp->sender_side && srm_stats_is_enabled();
 	uint64_t phase_start = phase_stats ? rdtsc() : 0;
@@ -1887,6 +2116,15 @@ static inline int _mlx5_post_send(struct ibv_qp *ibqp, struct ibv_send_wr *wr,
 		mlx5_spin_lock(&qp->sq.lock);
 	if (phase_stats && lock_sq)
 		srm_reserve_stats.lock_cycles += rdtsc() - phase_start;
+
+	if (unlikely(qp->srm_adaptive &&
+		     (err = mlx5_srm_adaptive_route(qp)))) {
+		if (bad_wr)
+			*bad_wr = wr;
+		if (lock_sq)
+			mlx5_spin_unlock(&qp->sq.lock);
+		return err;
+	}
 
 	next_fence = qp->fm_cache;
 	if (unlikely(qp->hollow_rc && qp->sender_side && !srm_fast)) {
@@ -1914,6 +2152,18 @@ static inline int _mlx5_post_send(struct ibv_qp *ibqp, struct ibv_send_wr *wr,
 		uint32_t post_ctrl_slot_idx = qp->sq_ctrl_slot_idx;
 		struct mlx5_srm_mapping_bundle *post_mapping = qp->srm_mapping;
 		bool srm_signaled;
+
+		/* Migration's remote-ordering proof is for ordered SEND streams.
+		 * Each accepted WR must fit one reserved 64-byte SQ slot. */
+		if (qp->srm_adaptive &&
+		    ((wr->opcode != IBV_WR_SEND && wr->opcode != IBV_WR_SEND_WITH_IMM) ||
+		     (wr->send_flags & IBV_SEND_INLINE) || wr->num_sge < 0 ||
+		     wr->num_sge > 2)) {
+			err = EOPNOTSUPP;
+			if (bad_wr)
+				*bad_wr = wr;
+			goto out;
+		}
 
 		/* Ordered byte streams must never stripe one logical QP across
 		 * independent small/large transport QPs. Ordinary/MPI defaults stay
@@ -1946,11 +2196,13 @@ static inline int _mlx5_post_send(struct ibv_qp *ibqp, struct ibv_send_wr *wr,
 				srm_reserve_stats.pre_reserve_cycles +=
 					reserve_start - iter_start;
 			}
-			err = srm_reserve_wqe_blocking(post_ctrl,
-						       post_wq->wqe_cnt,
-						       post_ctrl_slot_idx,
-						       post_kernel_qpn,
-						       &slot, &cons);
+			if (qp->srm_adaptive)
+				err = srm_reserve_wqe_nonblocking(post_ctrl,
+					post_wq->wqe_cnt, &slot, &cons);
+			else
+				err = srm_reserve_wqe_blocking(post_ctrl,
+					post_wq->wqe_cnt, post_ctrl_slot_idx,
+					post_kernel_qpn, &slot, &cons);
 			if (err) {
 				if (bad_wr)
 					*bad_wr = wr;
@@ -2333,6 +2585,18 @@ static inline int _mlx5_post_send(struct ibv_qp *ibqp, struct ibv_send_wr *wr,
 		 * Its immutable marker must already be linked into the CQ. */
 		if (srm_signaled && (qp->srm_cq_dispatch || qp->srm_cq_direct))
 			mlx5_srm_queue_completion(qp, post_ctrl, slot, wr_id, wr);
+		if (qp->srm_adaptive) {
+			if (qp->srm_adaptive_has_last && !qp->srm_adaptive_repeat_seen) {
+				struct mlx5_sq_ctrl_page *global =
+					to_mctx(ibqp->context)->srm_ctrl_map;
+
+				__atomic_fetch_add(&global->adaptive_repeated, 1,
+						   __ATOMIC_RELAXED);
+				qp->srm_adaptive_repeat_seen = 1;
+			}
+			mlx5_srm_adaptive_publish(qp, post_publish_token,
+				post_publish_depth, slot, mlx5_srm_wr_data_bytes(wr));
+		}
 		if (srm_fast)
 			srm_mark_wqe_ready(post_ctrl, post_publish_token,
 					   post_publish_depth,

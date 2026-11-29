@@ -1301,6 +1301,8 @@ static inline int mlx5_srm_poll_watermarks(struct mlx5_cq *cq, int ne,
 			uint64_t completed;
 			uint64_t error_idx;
 			uint64_t target;
+			uint64_t gate_prefix = 0;
+			bool gate_flush = false;
 			struct mlx5_srm_dispatch_status *status = NULL;
 
 			marker = &qp->srm_completion_ring[
@@ -1313,10 +1315,29 @@ static inline int mlx5_srm_poll_watermarks(struct mlx5_cq *cq, int ne,
 				if (!status->dispatched)
 					break;
 			} else {
+				/* A dependency error permanently forbids this SQ suffix
+				 * from reaching hardware. Report its accepted logical WRs
+				 * as flushed without inventing hardware completion/credit.
+				 * First drain the whole physical prefix: a suffix marker
+				 * can also retire earlier unsignaled logical WRs whose DMA
+				 * buffers must remain live, even without an earlier marker.
+				 * The marker FIFO additionally preserves completion order.
+				 * The gate flag is boolean, NOT an ibv_wc_status value. */
+				if (qp->srm_adaptive &&
+				    __atomic_load_n(&ctrl->adaptive_gate_error,
+						    __ATOMIC_ACQUIRE)) {
+					uint64_t gate_idx = __atomic_load_n(
+						&ctrl->adaptive_gate_error_idx,
+						__ATOMIC_RELAXED);
+
+					gate_flush = (int64_t)(target - gate_idx) >= 0;
+					gate_prefix = gate_idx - 1;
+				}
 				completed = __atomic_load_n(&ctrl->cons_idx,
 							    __ATOMIC_ACQUIRE);
 				/* Signed modular comparison remains correct at u64 wrap. */
-				if ((int64_t)(completed - target) < 0)
+				if ((int64_t)(completed -
+					      (gate_flush ? gate_prefix : target)) < 0)
 					break;
 			}
 
@@ -1328,7 +1349,9 @@ static inline int mlx5_srm_poll_watermarks(struct mlx5_cq *cq, int ne,
 			if (cur->opcode == IBV_WC_RDMA_READ)
 				cur->byte_len = marker->byte_len;
 
-			if (status) {
+			if (gate_flush) {
+				cur->status = IBV_WC_WR_FLUSH_ERR;
+			} else if (status) {
 				cur->status = (enum ibv_wc_status)status->status;
 				cur->vendor_err = status->vendor_err;
 			} else {
