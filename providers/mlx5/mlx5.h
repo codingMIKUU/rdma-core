@@ -83,6 +83,26 @@ enum {
 #define MLX5_MAX_LOG2_CONTIG_BLOCK_SIZE 23
 #define MLX5_MIN_LOG2_CONTIG_BLOCK_SIZE 12
 
+/* Native RC ibv_post_send() phase timings, independent of MLX5_SRM_STATS.
+ * Disabled builds contain no new timestamp reads or accounting. Report one
+ * thread-local window per REPORT_CALLS successful, nonempty post_send calls.
+ * A WR chain is one sample; per-WR values below are amortized costs, not
+ * individual WR latencies. DB completion means CPU-side MMIO/flush completed,
+ * not NIC execution or receipt of a CQE. Rebuild libmlx5 after changing this.
+ */
+#ifndef MLX5_RC_POST_SEND_STATS
+#define MLX5_RC_POST_SEND_STATS 0
+#endif
+#ifndef MLX5_RC_POST_SEND_STATS_REPORT_CALLS
+#define MLX5_RC_POST_SEND_STATS_REPORT_CALLS (1ULL << 20)
+#endif
+#if MLX5_RC_POST_SEND_STATS != 0 && MLX5_RC_POST_SEND_STATS != 1
+#error "MLX5_RC_POST_SEND_STATS must be 0 or 1"
+#endif
+#if MLX5_RC_POST_SEND_STATS_REPORT_CALLS < 1
+#error "MLX5_RC_POST_SEND_STATS_REPORT_CALLS must be positive"
+#endif
+
 
 //fcscale
 #define MAX_XRC_QP_PER_QP 8192
@@ -309,7 +329,11 @@ struct mlx5_reserved_qpns {
 
 struct mlx5_dv_context_ops;
 struct mlx5_srm_mapping_bundle;
-#define MLX5_SRM_ADAPTIVE_MAX_LANES 64U
+#define MLX5_SRM_ADAPTIVE_MAX_LANES 32768U
+#define MLX5_SRM_LANE_CHUNK_SHIFT 8U
+#define MLX5_SRM_LANE_CHUNK_SIZE (1U << MLX5_SRM_LANE_CHUNK_SHIFT)
+#define MLX5_SRM_LANE_CHUNKS (MLX5_SRM_ADAPTIVE_MAX_LANES / MLX5_SRM_LANE_CHUNK_SIZE)
+struct mlx5_srm_peer_catalog;
 
 #define MLX5_DMA_MMO_MAX_SIZE	(1ULL << 31)
 struct mlx5_dma_mmo_caps {
@@ -339,8 +363,9 @@ struct mlx5_context {
 	size_t				srm_ctrl_map_len;
 	struct mlx5_srm_mapping_bundle	*srm_mapping_bundles;
 	/* Published once; adaptive lane mappings live until context teardown. */
-	struct mlx5_srm_mapping_bundle *srm_adaptive_lanes[MLX5_SRM_ADAPTIVE_MAX_LANES];
-	uint32_t srm_adaptive_lane_count;
+	struct mlx5_srm_peer_catalog **srm_adaptive_peers;
+	struct mlx5_srm_mapping_bundle **srm_slot_maps;
+	uint32_t srm_slot_capacity;
 
 	struct {
 		struct mlx5_srq	      **table;
@@ -531,7 +556,11 @@ struct mlx5_sq_ctrl_page {
 	uint64_t adaptive_gate_error_idx;
 	uint32_t adaptive_gate_error;
 	uint32_t adaptive_gate_wait_seq;
-	uint8_t slot_pad[120];
+	uint32_t adaptive_capacity;
+	uint32_t adaptive_peer_id;
+	uint32_t adaptive_refresh_pending;
+	uint32_t adaptive_refresh_seq;
+	uint8_t slot_pad[104];
 } __attribute__((aligned(64)));
 _Static_assert(sizeof(struct mlx5_sq_ctrl_page) == 512,
 	       "hollow RC ctrl ABI must occupy eight cachelines");
@@ -599,6 +628,8 @@ struct mlx5_srm_mapping_bundle {
 	uint32_t publish_depth;
 	struct mlx5_sq_ctrl_page *adaptive_ctrl_base;
 	uint32_t adaptive_lane_count;
+	uint32_t adaptive_peer_id;
+	uint32_t adaptive_local_lane;
 	bool adaptive_pinned;
 	void *sq_map;
 	size_t sq_map_len;
@@ -614,6 +645,29 @@ struct mlx5_srm_mapping_bundle {
 	uint32_t farm_bf_buf_size;
 	uint32_t farm_direct_db_batch;
 };
+
+struct mlx5_srm_peer_catalog {
+	pthread_mutex_t refresh_mutex;
+	uint32_t peer_id;
+	uint32_t master_slot;
+	uint32_t mapped_count;
+	uint32_t generation;
+	struct mlx5_srm_mapping_bundle **chunks[MLX5_SRM_LANE_CHUNKS];
+};
+
+/* Append-only chunks are release-published before mapped_count. No reader
+ * observes reallocations or a freed vector while posting a WR. */
+static inline struct mlx5_srm_mapping_bundle *mlx5_srm_catalog_lane(
+	struct mlx5_srm_peer_catalog *peer, uint32_t local)
+{
+	uint32_t count = __atomic_load_n(&peer->mapped_count, __ATOMIC_ACQUIRE);
+	struct mlx5_srm_mapping_bundle **chunk;
+
+	if (local >= count)
+		return NULL;
+	chunk = peer->chunks[local >> MLX5_SRM_LANE_CHUNK_SHIFT];
+	return chunk ? chunk[local & (MLX5_SRM_LANE_CHUNK_SIZE - 1)] : NULL;
+}
 
 struct mlx5_parent_domain {
 	struct mlx5_pd mpd;
@@ -942,11 +996,13 @@ struct mlx5_qp {
 	uint8_t hollow_rc;
 	uint8_t srm_fast_ready;
 	uint8_t srm_large_fast_ready;
+	struct mlx5_srm_peer_catalog *srm_peer;
 	uint8_t srm_adaptive_legacy;
 	uint8_t srm_adaptive;
 	uint8_t srm_adaptive_has_last;
 	uint8_t srm_adaptive_repeat_seen;
 	uint32_t srm_adaptive_epoch;
+	uint32_t srm_adaptive_home;
 	uint32_t srm_adaptive_last_lane;
 	uint64_t srm_adaptive_last;
 	uint8_t srm_cq_mode_known;
@@ -1588,6 +1644,7 @@ int mlx5_qp_fill_wr_pfns(struct mlx5_qp *mqp,
 			 const struct mlx5dv_qp_init_attr *mlx5_attr);
 void mlx5_srm_release_tables(struct mlx5_context *ctx);
 void mlx5_srm_release_mappings(struct mlx5_context *ctx);
+int mlx5_srm_adaptive_refresh(struct mlx5_qp *qp);
 void clean_dyn_uars(struct ibv_context *context);
 void mlx5_set_singleton_nc_uar(struct ibv_context *context);
 

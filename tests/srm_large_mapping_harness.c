@@ -11,6 +11,7 @@
 #include <string.h>
 #include <sys/mman.h>
 
+#define MLX5_SRM_LANE_CHUNKS 128U
 #include "srm_mapping_types.inc"
 
 /* Only the enclosing objects are projected.  Types with ABI-sensitive sizes
@@ -23,14 +24,16 @@ struct test_wq {
 struct mlx5_context {
 	pthread_mutex_t srm_mapping_mutex;
 	struct mlx5_srm_mapping_bundle *srm_mapping_bundles;
-	struct mlx5_srm_mapping_bundle *srm_adaptive_lanes[64];
-	uint32_t srm_adaptive_lane_count;
+	struct mlx5_srm_peer_catalog **srm_adaptive_peers;
+	struct mlx5_srm_mapping_bundle **srm_slot_maps;
+	uint32_t srm_slot_capacity;
 	void *srm_ctrl_map;
 	size_t srm_ctrl_map_len;
 	struct { struct { int cmd_fd; } context; } ibv_ctx;
 };
 struct mlx5_qp {
 	struct mlx5_srm_mapping_bundle *srm_mapping, *srm_large_mapping;
+	struct mlx5_srm_peer_catalog *srm_peer;
 	void *sq_mmap_buf, *sq_start, *srm_large_sq_mmap_buf, *srm_large_sq_start;
 	size_t sq_mmap_len, srm_large_sq_mmap_len;
 	struct mlx5_sq_ctrl_page *sq_ctrl, *srm_large_sq_ctrl;

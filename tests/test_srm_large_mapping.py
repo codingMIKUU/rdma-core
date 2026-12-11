@@ -50,6 +50,7 @@ def main():
         extract(abi, r"^enum mlx5_ib_modify_qp_resp_mask\s*\{", True),
         extract(header, r"^struct mlx5_sq_ctrl_page\s*\{", True),
         extract(header, r"^struct mlx5_srm_mapping_bundle\s*\{", True),
+        extract(header, r"^struct mlx5_srm_peer_catalog\s*\{", True),
     ])
     functions = "\n".join(extract(
         verbs, r"^(?:static )?(?:int|void) " + name + r"\([^;]*?\)\s*\{")

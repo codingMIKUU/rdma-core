@@ -461,6 +461,8 @@ enum mlx5_ib_modify_qp_mask {
 	MLX5_IB_MODIFY_QP_SRM_CQ_MODE = 1 << 1,
 	MLX5_IB_MODIFY_QP_SRM_CQ_DIRECT = 1 << 2,
 	MLX5_IB_MODIFY_QP_SRM_ADAPTIVE = 1 << 3,
+	/* Refresh immutable peer candidate mappings; attr_mask must be zero. */
+	MLX5_IB_MODIFY_QP_SRM_ADAPTIVE_REFRESH = 1 << 4,
 };
 
 struct mlx5_ib_modify_qp {
@@ -477,7 +479,8 @@ struct mlx5_ib_modify_qp_resp {
 	__u32	response_length;
 	__u32	dctn;
 	__u32   ece_options;
-	__u32   reserved;
+	/* Per-logical-QP sequential home lane; used only with adaptive ABI. */
+	__u32   adaptive_home_lane;
 	__u32	comp_mask;
 	__u64	sq_state_mmap_offset;
 	__u32	sq_state_mmap_len;
@@ -538,16 +541,22 @@ struct mlx5_ib_modify_qp_resp {
 	__u32	adaptive_abi;
 };
 
-#define MLX5_SRM_ADAPTIVE_ABI 0x41445102U
-#define MLX5_SRM_ADAPTIVE_MAX_LANES 64U
+#define MLX5_SRM_ADAPTIVE_ABI 0x41445105U
+/* Global stable transport slots, separate from the active probe budget. */
+#define MLX5_SRM_ADAPTIVE_MAX_LANES 32768U
 /* lane_stride allows validation before interpreting a descriptor.  Descriptor
  * adaptive_* fields are zero: the directory is immutable and non-recursive. */
 struct mlx5_srm_adaptive_directory {
 	__u32 abi;
 	__u32 lane_count;
 	__u32 lane_stride;
+	__u32 peer_id;
+	__u32 master_slot;
+	__u32 global_slot_capacity;
+	__u32 generation;
 	__u32 reserved;
-	struct mlx5_ib_modify_qp_resp lane[MLX5_SRM_ADAPTIVE_MAX_LANES];
+	/* Local lane index -> descriptor containing its stable global slot. */
+	struct mlx5_ib_modify_qp_resp lane[];
 };
 
 enum mlx5_ib_modify_qp_resp_mask {

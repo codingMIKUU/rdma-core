@@ -3579,6 +3579,8 @@ static void mlx5_srm_release_mapping(struct mlx5_context *ctx,
 					break;
 				}
 			}
+			if (ctx->srm_slot_maps && bundle->slot_idx < ctx->srm_slot_capacity)
+				ctx->srm_slot_maps[bundle->slot_idx] = NULL;
 			munmap(bundle->sq_map, bundle->sq_map_len);
 			munmap(bundle->publish_map, bundle->publish_map_len);
 			if (bundle->farm_uar_map && bundle->farm_uar_map_len)
@@ -3602,6 +3604,7 @@ static void mlx5_srm_release_mapping(struct mlx5_context *ctx,
 	qp->sq_publish_depth = 0;
 	qp->srm_fast_ready = 0;
 	qp->srm_adaptive = 0;
+	qp->srm_peer = NULL;
 	qp->srm_adaptive_has_last = 0;
 	qp->srm_adaptive_epoch = 0;
 	qp->srm_adaptive_last_lane = 0;
@@ -3633,8 +3636,25 @@ void mlx5_srm_release_mappings(struct mlx5_context *ctx)
 			munmap(bundle->farm_db_map, bundle->farm_db_map_len);
 		free(bundle);
 	}
-	ctx->srm_adaptive_lane_count = 0;
-	memset(ctx->srm_adaptive_lanes, 0, sizeof(ctx->srm_adaptive_lanes));
+	if (ctx->srm_adaptive_peers) {
+		uint32_t i, j;
+
+		for (i = 0; i < ctx->srm_slot_capacity; ++i) {
+			struct mlx5_srm_peer_catalog *peer = ctx->srm_adaptive_peers[i];
+
+			if (!peer)
+				continue;
+			for (j = 0; j < MLX5_SRM_LANE_CHUNKS; ++j)
+				free(peer->chunks[j]);
+			pthread_mutex_destroy(&peer->refresh_mutex);
+			free(peer);
+		}
+		free(ctx->srm_adaptive_peers);
+		ctx->srm_adaptive_peers = NULL;
+	}
+	free(ctx->srm_slot_maps);
+	ctx->srm_slot_maps = NULL;
+	ctx->srm_slot_capacity = 0;
 	if (ctx->srm_ctrl_map) {
 		munmap(ctx->srm_ctrl_map, ctx->srm_ctrl_map_len);
 		ctx->srm_ctrl_map = NULL;
@@ -3687,11 +3707,17 @@ static int mlx5_srm_acquire_mapping(struct mlx5_context *ctx,
 	}
 
 	pthread_mutex_lock(&ctx->srm_mapping_mutex);
-	for (bundle = ctx->srm_mapping_bundles; bundle;
-	     bundle = bundle->next) {
-		if (bundle->kernel_qpn == resp->kernel_qpn &&
-		    bundle->slot_idx == resp->sq_state_slot_idx)
-			break;
+	if (ctx->srm_slot_maps && resp->sq_state_slot_idx < ctx->srm_slot_capacity) {
+		bundle = ctx->srm_slot_maps[resp->sq_state_slot_idx];
+		if (bundle && bundle->kernel_qpn != resp->kernel_qpn) {
+			errno = EPROTO;
+			goto err_unlock;
+		}
+	} else {
+		for (bundle = ctx->srm_mapping_bundles; bundle; bundle = bundle->next)
+			if (bundle->kernel_qpn == resp->kernel_qpn &&
+			    bundle->slot_idx == resp->sq_state_slot_idx)
+				break;
 	}
 
 	if (bundle) {
@@ -3777,6 +3803,8 @@ static int mlx5_srm_acquire_mapping(struct mlx5_context *ctx,
 	bundle->farm_direct_db_batch = resp->farm_direct_db_batch;
 	bundle->next = ctx->srm_mapping_bundles;
 	ctx->srm_mapping_bundles = bundle;
+	if (ctx->srm_slot_maps && bundle->slot_idx < ctx->srm_slot_capacity)
+		ctx->srm_slot_maps[bundle->slot_idx] = bundle;
 
 attach:
 	ctrl_base = ctx->srm_ctrl_map;
@@ -3811,108 +3839,234 @@ err_unlock:
 	return errno;
 }
 
-/* All candidate maps are prepared at attach time.  Posting never mmaps or
- * takes the context mutex, and old completion-marker ctrl pointers stay valid
- * until context close even after their logical QP has moved to another lane. */
-static int mlx5_srm_acquire_adaptive_mapping(
-	struct mlx5_context *ctx, struct mlx5_qp *qp,
-	const struct mlx5_ib_modify_qp_resp *resp)
+/* Append-only peer catalogs. Control refresh runs outside logical SQ locks;
+ * only complete descriptor batches become visible to posting threads. */
+static int mlx5_srm_map_adaptive_directory(struct mlx5_context *ctx,
+	struct mlx5_qp *qp, const struct mlx5_ib_modify_qp_resp *resp,
+	struct mlx5_srm_peer_catalog *locked_peer)
 {
-	struct mlx5_srm_adaptive_directory *directory = MAP_FAILED;
-	struct mlx5_srm_mapping_bundle *lanes[MLX5_SRM_ADAPTIVE_MAX_LANES];
-	uint32_t lane_count, i;
+	struct mlx5_srm_adaptive_directory *directory;
+	struct mlx5_srm_peer_catalog *peer = NULL;
+	struct mlx5_qp *scratch = NULL;
+	uint32_t count, capacity, i;
+	bool held = false;
 	int ret = EPROTO;
 
 	if (resp->adaptive_abi != MLX5_SRM_ADAPTIVE_ABI ||
 	    resp->adaptive_mmap_len < sizeof(*directory) ||
 	    qp->srm_cq_dispatch || qp->srm_cq_direct ||
-	    !(qp->flags & MLX5_QP_FLAGS_HOLLOW_ORDERED) ||
 	    resp->large_kernel_qpn || resp->kernel_sq_wqe_shift != 6)
 		return EPROTO;
-
-	lane_count = __atomic_load_n(&ctx->srm_adaptive_lane_count,
-				    __ATOMIC_ACQUIRE);
-	if (!lane_count) {
-		directory = mmap(NULL, resp->adaptive_mmap_len, PROT_READ,
-				 MAP_SHARED, ctx->ibv_ctx.context.cmd_fd,
-				 resp->adaptive_mmap_offset);
-		if (directory == MAP_FAILED)
-			return errno;
-		lane_count = directory->lane_count;
-		if (directory->abi != MLX5_SRM_ADAPTIVE_ABI || !lane_count ||
-		    lane_count > MLX5_SRM_ADAPTIVE_MAX_LANES ||
-		    directory->lane_stride != sizeof(directory->lane[0]))
-			goto out;
-
-		for (i = 0; i < lane_count; ++i) {
-			const struct mlx5_ib_modify_qp_resp *lane =
-				&directory->lane[i];
-
-			if (lane->sq_state_slot_idx != i || !lane->kernel_qpn ||
-			    lane->large_kernel_qpn ||
-			    lane->kernel_sq_wqe_cnt != resp->kernel_sq_wqe_cnt ||
-			    lane->kernel_sq_wqe_shift != resp->kernel_sq_wqe_shift ||
-			    lane->kernel_sq_max_post != resp->kernel_sq_max_post ||
-			    lane->kernel_sq_max_gs != resp->kernel_sq_max_gs ||
-			    lane->kernel_sq_qp_state_max_gs !=
-				resp->kernel_sq_qp_state_max_gs ||
-			    lane->publish_depth != resp->kernel_sq_wqe_cnt ||
-			    lane->publish_mmap_len <
-				(uint64_t)lane->publish_depth * sizeof(uint64_t) * 4)
-				goto out;
-			ret = mlx5_srm_acquire_mapping(ctx, qp, lane);
-			if (ret)
-				goto out;
-			pthread_mutex_lock(&ctx->srm_mapping_mutex);
-			if (!qp->srm_mapping->adaptive_pinned) {
-				qp->srm_mapping->adaptive_ctrl_base = ctx->srm_ctrl_map;
-				qp->srm_mapping->adaptive_lane_count = lane_count;
-				qp->srm_mapping->adaptive_pinned = true;
-			}
-			lanes[i] = qp->srm_mapping;
-			pthread_mutex_unlock(&ctx->srm_mapping_mutex);
-			ret = EPROTO;
-		}
-
-		pthread_mutex_lock(&ctx->srm_mapping_mutex);
-		if (ctx->srm_adaptive_lane_count &&
-		    ctx->srm_adaptive_lane_count != lane_count) {
-			pthread_mutex_unlock(&ctx->srm_mapping_mutex);
-			goto out;
-		}
-		if (!ctx->srm_adaptive_lane_count) {
-			for (i = 0; i < lane_count; ++i)
-				ctx->srm_adaptive_lanes[i] = lanes[i];
-			__atomic_store_n(&ctx->srm_adaptive_lane_count, lane_count,
-					 __ATOMIC_RELEASE);
-		}
-		pthread_mutex_unlock(&ctx->srm_mapping_mutex);
-	}
-	if (resp->sq_state_slot_idx >= lane_count ||
-	    ctx->srm_adaptive_lanes[resp->sq_state_slot_idx]->kernel_qpn !=
-		resp->kernel_qpn)
+	directory = mmap(NULL, resp->adaptive_mmap_len, PROT_READ, MAP_SHARED,
+			 ctx->ibv_ctx.context.cmd_fd, resp->adaptive_mmap_offset);
+	if (directory == MAP_FAILED)
+		return errno;
+	count = directory->lane_count;
+	capacity = directory->global_slot_capacity;
+	if (directory->abi != MLX5_SRM_ADAPTIVE_ABI || !count || !capacity ||
+	    capacity > MLX5_SRM_ADAPTIVE_MAX_LANES || count > capacity ||
+	    resp->adaptive_home_lane >= count ||
+	    directory->peer_id >= capacity || directory->master_slot >= capacity ||
+	    directory->lane_stride != sizeof(directory->lane[0]) ||
+	    sizeof(*directory) + (uint64_t)count * sizeof(directory->lane[0]) >
+		resp->adaptive_mmap_len)
 		goto out;
-	ret = mlx5_srm_acquire_mapping(ctx, qp, resp);
-	if (!ret) {
-		struct mlx5_sq_ctrl_page *control = ctx->srm_ctrl_map;
 
-		if (__atomic_load_n(&control->adaptive_abi, __ATOMIC_ACQUIRE) !=
-		    MLX5_SRM_ADAPTIVE_ABI) {
+	pthread_mutex_lock(&ctx->srm_mapping_mutex);
+	if (!ctx->srm_adaptive_peers) {
+		ctx->srm_adaptive_peers = calloc(capacity, sizeof(*ctx->srm_adaptive_peers));
+		ctx->srm_slot_maps = calloc(capacity, sizeof(*ctx->srm_slot_maps));
+		if (!ctx->srm_adaptive_peers || !ctx->srm_slot_maps) {
+			free(ctx->srm_adaptive_peers);
+			free(ctx->srm_slot_maps);
+			ctx->srm_adaptive_peers = NULL;
+			ctx->srm_slot_maps = NULL;
+			pthread_mutex_unlock(&ctx->srm_mapping_mutex);
+			ret = ENOMEM;
+			goto out;
+		}
+		ctx->srm_slot_capacity = capacity;
+	}
+	if (ctx->srm_slot_capacity != capacity) {
+		pthread_mutex_unlock(&ctx->srm_mapping_mutex);
+		goto out;
+	}
+	peer = ctx->srm_adaptive_peers[directory->peer_id];
+	if (!peer) {
+		peer = calloc(1, sizeof(*peer));
+		if (!peer) {
+			pthread_mutex_unlock(&ctx->srm_mapping_mutex);
+			ret = ENOMEM;
+			goto out;
+		}
+		ret = pthread_mutex_init(&peer->refresh_mutex, NULL);
+		if (ret) {
+			free(peer);
+			pthread_mutex_unlock(&ctx->srm_mapping_mutex);
+			goto out;
+		}
+		peer->peer_id = directory->peer_id;
+		peer->master_slot = directory->master_slot;
+		ctx->srm_adaptive_peers[directory->peer_id] = peer;
+	}
+	pthread_mutex_unlock(&ctx->srm_mapping_mutex);
+	ret = EPROTO;
+	if (peer->master_slot != directory->master_slot ||
+	    (locked_peer && locked_peer != peer))
+		goto out;
+	if (!locked_peer) {
+		pthread_mutex_lock(&peer->refresh_mutex);
+		held = true;
+	}
+	scratch = calloc(1, sizeof(*scratch));
+	if (!scratch) {
+		ret = ENOMEM;
+		goto out;
+	}
+	scratch->hollow_rc = qp->hollow_rc;
+	scratch->sender_side = qp->sender_side;
+	/* This temporary handle owns mappings only, not posting metadata. Do
+	 * not copy mutable qp->sq while another writer holds its SQ lock. */
+	scratch->sq.wqe_cnt = resp->kernel_sq_wqe_cnt;
+	scratch->sq.wqe_shift = resp->kernel_sq_wqe_shift;
+	scratch->sq.wrid = (void *)1;
+	scratch->sq_metadata_cnt = resp->kernel_sq_wqe_cnt;
+	for (i = peer->mapped_count; i < count; ++i) {
+		const struct mlx5_ib_modify_qp_resp *lane = &directory->lane[i];
+		uint32_t chunk = i >> MLX5_SRM_LANE_CHUNK_SHIFT;
+		struct mlx5_srm_mapping_bundle *bundle;
+		struct mlx5_sq_ctrl_page *control;
+
+		if (lane->sq_state_slot_idx >= capacity || !lane->kernel_qpn ||
+		    lane->large_kernel_qpn || lane->kernel_sq_wqe_cnt != resp->kernel_sq_wqe_cnt ||
+		    lane->kernel_sq_wqe_shift != resp->kernel_sq_wqe_shift ||
+		    lane->kernel_sq_max_post != resp->kernel_sq_max_post ||
+		    lane->kernel_sq_max_gs != resp->kernel_sq_max_gs ||
+		    lane->kernel_sq_qp_state_max_gs != resp->kernel_sq_qp_state_max_gs ||
+		    lane->publish_depth != resp->kernel_sq_wqe_cnt ||
+		    lane->publish_mmap_len < (uint64_t)lane->publish_depth * sizeof(uint64_t) * 4)
+			goto out;
+		if (!peer->chunks[chunk]) {
+			peer->chunks[chunk] = calloc(MLX5_SRM_LANE_CHUNK_SIZE,
+						    sizeof(*peer->chunks[chunk]));
+			if (!peer->chunks[chunk]) {
+				ret = ENOMEM;
+				goto out;
+			}
+		}
+		ret = mlx5_srm_acquire_mapping(ctx, scratch, lane);
+		if (ret)
+			goto out;
+		bundle = scratch->srm_mapping;
+		control = ctx->srm_ctrl_map;
+		if (__atomic_load_n(&control[lane->sq_state_slot_idx].adaptive_peer_id,
+				    __ATOMIC_ACQUIRE) != peer->peer_id ||
+		    __atomic_load_n(&control[lane->sq_state_slot_idx].adaptive_abi,
+				    __ATOMIC_ACQUIRE) != MLX5_SRM_ADAPTIVE_ABI) {
 			ret = EPROTO;
 			goto out;
 		}
-		qp->srm_adaptive = 1;
-		qp->srm_adaptive_has_last = 0;
-		qp->srm_adaptive_epoch = 0;
+		pthread_mutex_lock(&ctx->srm_mapping_mutex);
+		if (!bundle->adaptive_pinned) {
+			bundle->adaptive_ctrl_base = control;
+			bundle->adaptive_lane_count = capacity;
+			bundle->adaptive_peer_id = peer->peer_id;
+			bundle->adaptive_local_lane = i;
+			bundle->adaptive_pinned = true;
+		}
+		peer->chunks[chunk][i & (MLX5_SRM_LANE_CHUNK_SIZE - 1)] = bundle;
+		pthread_mutex_unlock(&ctx->srm_mapping_mutex);
+		ret = EPROTO;
+	}
+	if (!ctx->srm_ctrl_map ||
+	    __atomic_load_n(&((struct mlx5_sq_ctrl_page *)ctx->srm_ctrl_map)
+		[peer->master_slot].adaptive_peer_id, __ATOMIC_ACQUIRE) != peer->peer_id)
+		goto out;
+	if (count > peer->mapped_count) {
+		peer->generation = directory->generation;
+		__atomic_store_n(&peer->mapped_count, count, __ATOMIC_RELEASE);
+	}
+	if (!locked_peer) {
+		struct mlx5_sq_ctrl_page *ctrl = ctx->srm_ctrl_map;
+
+		if (resp->sq_state_slot_idx >= capacity ||
+		    ctrl[resp->sq_state_slot_idx].adaptive_peer_id != peer->peer_id) {
+			ret = EPROTO;
+			goto out;
+		}
+		ret = mlx5_srm_acquire_mapping(ctx, qp, resp);
+		if (!ret) {
+			/* Negotiating adaptive routing also enables logical-QP
+			 * ordering. READ/WRITE applications need no SEND-specific
+			 * environment opt-in to retain their RC ordering contract. */
+			qp->flags |= MLX5_QP_FLAGS_HOLLOW_ORDERED;
+			qp->srm_peer = peer;
+			qp->srm_adaptive = 1;
+			qp->srm_adaptive_has_last = 0;
+			qp->srm_adaptive_home = resp->adaptive_home_lane;
+			qp->srm_adaptive_epoch = 0;
+		}
+	} else {
+		ret = 0;
 	}
 out:
-	if (directory != MAP_FAILED)
-		munmap(directory, resp->adaptive_mmap_len);
-	/* A retry on this same logical QP must re-enter adaptive setup rather
-	 * than mistake the last partially mapped candidate for a complete attach.
-	 * Context-pinned candidates remain cached for the next attempt. */
+	if (scratch) {
+		/* Partial unpinned last mapping is dropped; published candidates
+		 * remain pinned and are reused by the next refresh attempt. */
+		mlx5_srm_release_mapping(ctx, scratch);
+		free(scratch);
+	}
+	if (held)
+		pthread_mutex_unlock(&peer->refresh_mutex);
+	munmap(directory, resp->adaptive_mmap_len);
+	return ret;
+}
+
+static int mlx5_srm_acquire_adaptive_mapping(struct mlx5_context *ctx,
+	struct mlx5_qp *qp, const struct mlx5_ib_modify_qp_resp *resp)
+{
+	int ret = mlx5_srm_map_adaptive_directory(ctx, qp, resp, NULL);
+
 	if (ret)
 		mlx5_srm_release_mapping(ctx, qp);
+	return ret;
+}
+
+int mlx5_srm_adaptive_refresh(struct mlx5_qp *qp)
+{
+	struct mlx5_context *ctx = to_mctx(qp->ibv_qp->context);
+	struct mlx5_srm_peer_catalog *peer = qp->srm_peer;
+	struct mlx5_sq_ctrl_page *master;
+	struct mlx5_modify_qp cmd = {};
+	struct mlx5_modify_qp_ex_resp resp = {};
+	struct ibv_qp_attr attr = {};
+	int ret = 0;
+
+	if (!peer)
+		return EPROTO;
+	master = &((struct mlx5_sq_ctrl_page *)ctx->srm_ctrl_map)[peer->master_slot];
+	if (__atomic_load_n(&master->adaptive_capacity, __ATOMIC_ACQUIRE) <=
+	    __atomic_load_n(&peer->mapped_count, __ATOMIC_ACQUIRE))
+		return 0;
+	pthread_mutex_lock(&peer->refresh_mutex);
+	if (__atomic_load_n(&master->adaptive_capacity, __ATOMIC_ACQUIRE) <= peer->mapped_count)
+		goto out;
+	__atomic_fetch_add(&master->adaptive_refresh_pending, 1, __ATOMIC_ACQ_REL);
+	__atomic_fetch_add(&master->adaptive_refresh_seq, 1, __ATOMIC_RELEASE);
+	cmd.comp_mask = MLX5_IB_MODIFY_QP_SRM_CQ_MODE |
+		MLX5_IB_MODIFY_QP_SRM_ADAPTIVE | MLX5_IB_MODIFY_QP_SRM_ADAPTIVE_REFRESH;
+	ret = ibv_cmd_modify_qp_ex(qp->ibv_qp, &attr, 0, &cmd.ibv_cmd,
+		sizeof(cmd), &resp.ibv_resp, sizeof(resp));
+	if (!ret) {
+		if (!(resp.drv_payload.comp_mask & MLX5_IB_MODIFY_QP_RESP_MASK_ADAPTIVE))
+			ret = EPROTO;
+		else
+			ret = mlx5_srm_map_adaptive_directory(ctx, qp, &resp.drv_payload, peer);
+	}
+	__atomic_fetch_add(&master->adaptive_refresh_seq, 1, __ATOMIC_RELEASE);
+	__atomic_fetch_sub(&master->adaptive_refresh_pending, 1, __ATOMIC_RELEASE);
+out:
+	pthread_mutex_unlock(&peer->refresh_mutex);
 	return ret;
 }
 
@@ -4439,6 +4593,7 @@ int __mlx5_modify_qp(struct ibv_qp *qp, struct ibv_qp_attr *attr,
 					context, mqp, &resp.drv_payload);
 
 			if (mapping_ret) {
+				errno = mapping_ret;
 				fprintf(stderr,
 					"SRM userspace mapping failed: usr_qpn=%u "
 					"kernel_qpn=%u comp_mask=0x%llx ret=%d "
